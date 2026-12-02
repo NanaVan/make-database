@@ -1,740 +1,729 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-NUBASE Ionic Mass Database Generator & Viewer (PyQt5)
-- Supports NUBASE 1997 / 2003 / 2012 / 2016 / 2020 / 2026
-- Background QThread generation with automatic SQLite indexing
-- Preset (Full / onlineTool) and custom column export
-- Quick ion-string parser + 4-field independent filter + column sorting
-"""
 
 import os
-import platform
 import re
-import sqlite3
 import sys
 import time
-
+import sqlite3
+import platform
 import pandas as pd
+
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
-from PyQt5.QtSql import QSqlDatabase, QSqlQuery, QSqlTableModel
+from PyQt5.QtSql import QSqlDatabase, QSqlTableModel, QSqlQuery
 from PyQt5.QtWidgets import (
-    QAbstractItemView,
-    QApplication,
-    QCheckBox,
-    QComboBox,
-    QFileDialog,
-    QGridLayout,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMainWindow,
-    QMessageBox,
-    QPushButton,
-    QStatusBar,
-    QTableView,
-    QVBoxLayout,
-    QWidget,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QGroupBox, QLabel, QComboBox, QCheckBox, QLineEdit,
+    QPushButton, QFileDialog, QTableView, QHeaderView, QAbstractItemView,
+    QMessageBox, QStatusBar, QSplitter
 )
 
 # ==============================================================================
-# Core Constants & NUBASE Configuration
+# 1. 常量与物理/格式配置
 # ==============================================================================
-ME_U = 5.485799090441e-4       # CODATA 2022 electron mass in u
-KEV_TO_U = 1.07354410083e-6    # CODATA 2022 u per 1 keV
+ME_U = 5.485799090441e-4       # CODATA 2022 电子质量 (u)
+KEV2U = 1.07354410083e-6       # 1 keV 对应的原子质量单位 (u)
+CF_PAGES_LIMIT_MIB = 25.0      # Cloudflare Pages 单文件上限 (MiB)
 
 NUBASE_DIR = "./nubase-files"
 BINDING_ENERGY_CSV = "./binding_energy.csv"
 
-# Dropdown label -> (year, filename)
 NUBASE_FILES = {
-    "NUBASE2026": ("2026", "nubase.mas26.txt"),
-    "NUBASE2020": ("2020", "nubase_4.mas20.txt"),
-    "NUBASE2016": ("2016", "nubtab16d.asc"),
-    "NUBASE2012": ("2012", "nubtab12.asc"),
-    "NUBASE2003": ("2003", "nubtab03.txt"),
     "NUBASE1997": ("1997", "nubtab97.asc"),
+    "NUBASE2003": ("2003", "nubtab03.txt"),
+    "NUBASE2012": ("2012", "nubtab12.asc"),
+    "NUBASE2016": ("2016", "nubtab16d.asc"),
+    "NUBASE2020": ("2020", "nubase_4.mas20.txt"),
+    "NUBASE2026": ("2026", "nubase.mas26.txt"),
 }
 
+# Z -> Element 符号映射表 (Z = 0..118)
 Z_TO_ELEMENT = {
-    0: "n", 1: "H", 2: "He", 3: "Li", 4: "Be", 5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 10: "Ne",
-    11: "Na", 12: "Mg", 13: "Al", 14: "Si", 15: "P", 16: "S", 17: "Cl", 18: "Ar", 19: "K", 20: "Ca",
-    21: "Sc", 22: "Ti", 23: "V", 24: "Cr", 25: "Mn", 26: "Fe", 27: "Co", 28: "Ni", 29: "Cu", 30: "Zn",
-    31: "Ga", 32: "Ge", 33: "As", 34: "Se", 35: "Br", 36: "Kr", 37: "Rb", 38: "Sr", 39: "Y", 40: "Zr",
-    41: "Nb", 42: "Mo", 43: "Tc", 44: "Ru", 45: "Rh", 46: "Pd", 47: "Ag", 48: "Cd", 49: "In", 50: "Sn",
-    51: "Sb", 52: "Te", 53: "I", 54: "Xe", 55: "Cs", 56: "Ba", 57: "La", 58: "Ce", 59: "Pr", 60: "Nd",
-    61: "Pm", 62: "Sm", 63: "Eu", 64: "Gd", 65: "Tb", 66: "Dy", 67: "Ho", 68: "Er", 69: "Tm", 70: "Yb",
-    71: "Lu", 72: "Hf", 73: "Ta", 74: "W", 75: "Re", 76: "Os", 77: "Ir", 78: "Pt", 79: "Au", 80: "Hg",
-    81: "Tl", 82: "Pb", 83: "Bi", 84: "Po", 85: "At", 86: "Rn", 87: "Fr", 88: "Ra", 89: "Ac", 90: "Th",
-    91: "Pa", 92: "U", 93: "Np", 94: "Pu", 95: "Am", 96: "Cm", 97: "Bk", 98: "Cf", 99: "Es", 100: "Fm",
-    101: "Md", 102: "No", 103: "Lr", 104: "Rf", 105: "Db", 106: "Sg", 107: "Bh", 108: "Hs", 109: "Mt", 110: "Ds",
-    111: "Rg", 112: "Cn", 113: "Nh", 114: "Fl", 115: "Mc", 116: "Lv", 117: "Ts", 118: "Og",
+    0: "n", 1: "H", 2: "He", 3: "Li", 4: "Be", 5: "B", 6: "C", 7: "N", 8: "O", 9: "F",
+    10: "Ne", 11: "Na", 12: "Mg", 13: "Al", 14: "Si", 15: "P", 16: "S", 17: "Cl", 18: "Ar",
+    19: "K", 20: "Ca", 21: "Sc", 22: "Ti", 23: "V", 24: "Cr", 25: "Mn", 26: "Fe", 27: "Co",
+    28: "Ni", 29: "Cu", 30: "Zn", 31: "Ga", 32: "Ge", 33: "As", 34: "Se", 35: "Br", 36: "Kr",
+    37: "Rb", 38: "Sr", 39: "Y", 40: "Zr", 41: "Nb", 42: "Mo", 43: "Tc", 44: "Ru", 45: "Rh",
+    46: "Pd", 47: "Ag", 48: "Cd", 49: "In", 50: "Sn", 51: "Sb", 52: "Te", 53: "I", 54: "Xe",
+    55: "Cs", 56: "Ba", 57: "La", 58: "Ce", 59: "Pr", 60: "Nd", 61: "Pm", 62: "Sm", 63: "Eu",
+    64: "Gd", 65: "Tb", 66: "Dy", 67: "Ho", 68: "Er", 69: "Tm", 70: "Yb", 71: "Lu", 72: "Hf",
+    73: "Ta", 74: "W", 75: "Re", 76: "Os", 77: "Ir", 78: "Pt", 79: "Au", 80: "Hg", 81: "Tl",
+    82: "Pb", 83: "Bi", 84: "Po", 85: "At", 86: "Rn", 87: "Fr", 88: "Ra", 89: "Ac", 90: "Th",
+    91: "Pa", 92: "U", 93: "Np", 94: "Pu", 95: "Am", 96: "Cm", 97: "Bk", 98: "Cf", 99: "Es",
+    100: "Fm", 101: "Md", 102: "No", 103: "Lr", 104: "Rf", 105: "Db", 106: "Sg", 107: "Bh",
+    108: "Hs", 109: "Mt", 110: "Ds", 111: "Rg", 112: "Cn", 113: "Nh", 114: "Fl", 115: "Mc",
+    116: "Lv", 117: "Ts", 118: "Og",
 }
 
-NUBASE_SCHEMAS = {
-    "1997": {"mass": (18, 29), "dmass": (29, 38), "halflife": (60, 71), "jpi": (79, 93), "decay": (106, None)},
-    "2003": {"mass": (18, 29), "dmass": (29, 38), "halflife": (60, 71), "jpi": (79, 93), "decay": (106, None)},
-    "2012": {"mass": (18, 29), "dmass": (29, 38), "halflife": (60, 71), "jpi": (79, 93), "decay": (110, None)},
-    "2016": {"mass": (18, 29), "dmass": (29, 38), "halflife": (60, 71), "jpi": (79, 93), "decay": (110, None)},
-    "2020": {"mass": (18, 31), "dmass": (31, 42), "halflife": (69, 80), "jpi": (88, 102), "decay": (119, None)},
-    "2026": {"mass": (18, 31), "dmass": (31, 42), "halflife": (69, 80), "jpi": (88, 102), "decay": (119, None)},
-}
+# 全部 14 列定义（顺序与 SQLite 类型）
+ALL_COLUMNS = [
+    ("A", "INT NOT NULL"),
+    ("ELEMENT", "CHAR(2) NOT NULL"),
+    ("Q", "INT NOT NULL"),
+    ("Z", "INT NOT NULL"),
+    ("N", "INT NOT NULL"),
+    ("ISOMERIC", "CHAR(1) NOT NULL"),
+    ("TYPE", "TEXT NOT NULL"),
+    ("MASS", "DOUBLE"),
+    ("MASSACC", "REAL"),
+    ("BINDING_ENERGY", "DOUBLE"),
+    ("SOURCE", "TEXT"),
+    ("JPI", "TEXT"),
+    ("HALFLIFE", "TEXT"),
+    ("DECAYMODE", "TEXT"),
+]
 
-COLUMN_DEFS = {
-    "A":              "INT         NOT NULL",
-    "ELEMENT":        "CHAR(2)     NOT NULL",
-    "Q":              "INT         NOT NULL",
-    "Z":              "INT         NOT NULL",
-    "N":              "INT         NOT NULL",
-    "ISOMERIC":       "CHAR(1)     NOT NULL",
-    "TYPE":           "TEXT        NOT NULL",
-    "MASS":           "DOUBLE",
-    "MASSACC":        "REAL",
-    "BINDING_ENERGY": "DOUBLE",
-    "SOURCE":         "TEXT",
-    "JPI":            "TEXT",
-    "HALFLIFE":       "TEXT",
-    "DECAYMODE":      "TEXT",
-}
+COL_TYPE_MAP = dict(ALL_COLUMNS)
+ALL_COL_NAMES = [c[0] for c in ALL_COLUMNS]
 
 COLUMN_PRESETS = {
-    "全部列 (Full - 14列)": list(COLUMN_DEFS.keys()),
+    "全部列 (Full, 14列)": list(ALL_COL_NAMES),
     "onlineTool (9列)": ["A", "ELEMENT", "Q", "Z", "N", "ISOMERIC", "TYPE", "MASS", "HALFLIFE"],
 }
 
-MIX_PATTERN = re.compile(r"\b(?:sp|fs|ad)?mix\b", re.IGNORECASE)
-
-# Quick query parser: AElement / AElementQ / AElementQ(ISOMERIC) / ElementQ / ElementQ(ISOMERIC) / Element
+# 快捷查询正则: 208Pb79(0)+ / 208Pb79 / 208Pb / Pb79(1) / Pb / 1n0(0)
 ION_QUERY_RE = re.compile(
     r"^\s*(?P<A>\d+)?\s*(?P<EL>[A-Za-z]{1,2})\s*(?P<Q>\d+)?(?:\s*\(\s*(?P<ISO>[0-9A-Za-z])\s*\))?\s*\+?\s*$"
 )
 
 
-# ==============================================================================
-# Core Database Generation Logic
-# ==============================================================================
-def get_ion_type(electron_count: int) -> str:
-    if electron_count == 0:
-        return "bare"
-    return f"{Z_TO_ELEMENT[electron_count]}-like"
+def get_format_spec(year: str) -> dict:
+    """不同年份 NUBASE 固定列宽切片规则"""
+    if year in ("1997", "2003"):
+        return {"mass": (18, 29), "d_mass": (29, 38), "hl": (60, 71), "jpi": (79, 93), "decay": (106, 209)}
+    elif year in ("2012", "2016"):
+        return {"mass": (18, 29), "d_mass": (29, 38), "hl": (60, 71), "jpi": (79, 93), "decay": (110, 209)}
+    else:  # 2020, 2026
+        return {"mass": (18, 31), "d_mass": (31, 42), "hl": (69, 80), "jpi": (88, 102), "decay": (119, 209)}
 
 
-def load_binding_energy_map(csv_path: str) -> dict:
+def load_binding_energy_dict(csv_path: str) -> dict:
+    """将 binding_energy.csv 预加载为 O(1) 字典 {(element, Q): energy_ev}"""
     df = pd.read_csv(csv_path, comment="#")
-    be_map = {}
+    be_dict = {}
     for el, q, val in zip(df["Element"], df["Q"], df["Binding Energy"]):
-        be_map[(str(el).strip(), int(q))] = float(val)
-    return be_map
-
-
-def parse_half_life(raw_hl: str) -> str:
-    stubs = raw_hl.split()
-    if not stubs:
-        return "n/a"
-    hl = stubs[0].rstrip("#")
-    if hl and hl[-1].isdigit() and len(stubs) > 1:
-        hl += " " + stubs[1]
-    return hl
+        be_dict[(str(el).strip(), int(q))] = float(val)
+    return be_dict
 
 
 def build_nubase_db(
     nubase_path: str,
     binding_csv: str,
     year: str,
-    selected_cols: list,
-    db_path: str,
-    table_name: str = "IONICDATA",
+    columns: list,
+    output_path: str,
+    create_indexes: bool = True,
 ) -> dict:
+    """核心建库引擎：解析 NUBASE 文本并批量写入 SQLite"""
     t0 = time.perf_counter()
 
     if not os.path.exists(nubase_path):
-        raise FileNotFoundError(f"找不到 NUBASE 数据文件：{nubase_path}")
+        raise FileNotFoundError(f"找不到 NUBASE 文件: {nubase_path}")
     if not os.path.exists(binding_csv):
-        raise FileNotFoundError(f"找不到电子结合能文件：{binding_csv}")
-    if not selected_cols:
+        raise FileNotFoundError(f"找不到结合能文件: {binding_csv}")
+    if not columns:
         raise ValueError("请至少选择一列进行导出。")
 
-    schema = NUBASE_SCHEMAS[str(year)]
-    parent_dir = os.path.dirname(os.path.abspath(db_path))
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
-    if os.path.exists(db_path):
-        os.remove(db_path)
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    if out_dir and not os.path.exists(out_dir):
+        os.makedirs(out_dir, exist_ok=True)
 
-    be_map = load_binding_energy_map(binding_csv)
+    if os.path.exists(output_path):
+        os.remove(output_path)
 
-    s_mass = slice(*schema["mass"])
-    s_dmass = slice(*schema["dmass"])
-    s_hl = slice(*schema["halflife"])
-    s_jpi = slice(*schema["jpi"])
-    s_decay = slice(*schema["decay"])
+    be_dict = load_binding_energy_dict(binding_csv)
+    spec = get_format_spec(year)
 
-    rows_to_insert = []
+    col_defs = ", ".join(f"{col} {COL_TYPE_MAP[col]}" for col in columns)
+    placeholders = ", ".join(["?"] * len(columns))
+    insert_sql = f"INSERT INTO IONICDATA ({', '.join(columns)}) VALUES ({placeholders})"
+
+    rows_buffer = []
     skipped = {"non_exist": 0, "mix": 0, "no_mass": 0, "no_be": 0}
 
     with open(nubase_path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
+            if len(line) < 25:
+                continue
 
-            if "non-exist" in line:
+            lower_line = line.lower()
+            if "non-exist" in lower_line:
                 skipped["non_exist"] += 1
                 continue
-            jpi_raw = line[s_jpi]
-            if MIX_PATTERN.search(jpi_raw) or MIX_PATTERN.search(line[s_hl]):
+            if "mix" in lower_line:
                 skipped["mix"] += 1
                 continue
 
-            A = int(line[:3])
-            Z = int(line[4:7])
-            isomer_state = line[7]
-            element = Z_TO_ELEMENT[Z]
+            try:
+                A = int(line[0:3])
+                Z = int(line[4:7])
+            except ValueError:
+                continue
 
-            mass_tokens = line[s_mass].split()
-            dmass_tokens = line[s_dmass].split()
+            isomer_state = line[7]
+            element = Z_TO_ELEMENT.get(Z)
+            if element is None:
+                continue
+
+            mass_tokens = line[spec["mass"][0]:spec["mass"][1]].split()
             if not mass_tokens:
                 skipped["no_mass"] += 1
                 continue
 
-            mass_str = mass_tokens[0]
+            dm_tokens = line[spec["d_mass"][0]:spec["d_mass"][1]].split()
+            m_str = mass_tokens[0]
+            dm_str = dm_tokens[0] if dm_tokens else "0"
+
             try:
-                if mass_str.endswith("#"):
-                    atom_mass = A + float(mass_str[:-1]) * KEV_TO_U
+                if m_str.endswith("#"):
+                    atomic_mass = A + float(m_str[:-1]) * KEV2U
                     source = "estimated"
                 else:
-                    atom_mass = A + float(mass_str) * KEV_TO_U
+                    atomic_mass = A + float(m_str) * KEV2U
                     source = "measured"
+                mass_acc = float(dm_str.rstrip("#")) * KEV2U
             except ValueError:
                 skipped["no_mass"] += 1
                 continue
 
-            mass_acc = None
-            if dmass_tokens:
-                try:
-                    mass_acc = float(dmass_tokens[0].rstrip("#")) * KEV_TO_U
-                except ValueError:
-                    mass_acc = None
+            hl_stubs = line[spec["hl"][0]:spec["hl"][1]].split()
+            if hl_stubs:
+                hl = hl_stubs[0].rstrip("#")
+                if hl and hl[-1].isdigit() and len(hl_stubs) > 1:
+                    hl += " " + hl_stubs[1]
+            else:
+                hl = "n/a"
 
-            half_life = parse_half_life(line[s_hl])
-            jpi_base = ",".join(jpi_raw.split())
-            decay_base = line[s_decay].strip()
-
-            if Z > 0 and (element, 0) not in be_map:
-                skipped["no_be"] += 1
-                continue
+            jpi_raw = ",".join(line[spec["jpi"][0]:spec["jpi"][1]].split())
+            decay_raw = line[spec["decay"][0]:spec["decay"][1]].strip()
 
             Q = Z
-            b0 = be_map.get((element, 0), 0.0)
+            had_any_charge_state = False
 
             while True:
                 if Z == 0 and Q == 0:
-                    ion_mass = atom_mass
+                    ion_mass = atomic_mass
                     be_ev = 0.0
-                    jpi = jpi_base
-                    decay_mode = decay_base
-                elif Q == Z:
-                    be_ev = b0
-                    ion_mass = atom_mass - Q * ME_U + (be_ev / 1e3) * KEV_TO_U
-                    jpi = jpi_base
-                    decay_mode = decay_base
-                elif Q > 0 and (element, Q) in be_map:
-                    be_ev = b0 - be_map[(element, Q)]
-                    ion_mass = atom_mass - Q * ME_U + (be_ev / 1e3) * KEV_TO_U
+                    jpi = jpi_raw
+                    decay_mode = decay_raw
+                elif Z == Q and (element, 0) in be_dict:
+                    be0 = be_dict[(element, 0)]
+                    ion_mass = atomic_mass - Q * ME_U + (be0 / 1e3) * KEV2U
+                    be_ev = be0
+                    jpi = jpi_raw
+                    decay_mode = decay_raw
+                elif Q > 0 and (element, 0) in be_dict and (element, Q) in be_dict:
+                    be_diff = be_dict[(element, 0)] - be_dict[(element, Q)]
+                    ion_mass = atomic_mass - Q * ME_U + (be_diff / 1e3) * KEV2U
+                    be_ev = be_diff
                     jpi = ""
                     decay_mode = ""
                 else:
+                    if not had_any_charge_state:
+                        skipped["no_be"] += 1
                     break
 
-                record = {
+                had_any_charge_state = True
+                e_count = Z - Q
+                ion_type = "bare" if e_count == 0 else f"{Z_TO_ELEMENT[e_count]}-like"
+
+                record_map = {
                     "A": A,
                     "ELEMENT": element,
                     "Q": Q,
                     "Z": Z,
                     "N": A - Z,
                     "ISOMERIC": isomer_state,
-                    "TYPE": get_ion_type(Z - Q),
+                    "TYPE": ion_type,
                     "MASS": ion_mass,
                     "MASSACC": mass_acc,
                     "BINDING_ENERGY": be_ev,
                     "SOURCE": source,
                     "JPI": jpi,
-                    "HALFLIFE": half_life,
+                    "HALFLIFE": hl,
                     "DECAYMODE": decay_mode,
                 }
-                rows_to_insert.append(tuple(record[col] for col in selected_cols))
+                rows_buffer.append(tuple(record_map[c] for c in columns))
+
+                if Q == 0:
+                    break
                 Q -= 1
 
-    conn = sqlite3.connect(db_path)
-    c = conn.cursor()
-    col_schema_sql = ",\n    ".join(f"{col} {COLUMN_DEFS[col]}" for col in selected_cols)
-    c.execute(f"CREATE TABLE {table_name} (\n    {col_schema_sql}\n);")
+    conn = sqlite3.connect(output_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA synchronous = OFF;")
+        cur.execute("PRAGMA journal_mode = MEMORY;")
+        cur.execute(f"CREATE TABLE IONICDATA ({col_defs});")
+        cur.executemany(insert_sql, rows_buffer)
 
-    placeholders = ", ".join(["?"] * len(selected_cols))
-    col_names_sql = ", ".join(selected_cols)
-    c.executemany(
-        f"INSERT INTO {table_name} ({col_names_sql}) VALUES ({placeholders})",
-        rows_to_insert,
-    )
+        # 仅在本地模式下建立查询索引；网页端模式跳过索引以保持体积 < 25 MiB
+        if create_indexes:
+            col_set = set(columns)
+            if "A" in col_set:
+                cur.execute("CREATE INDEX idx_a ON IONICDATA (A);")
+            if "ELEMENT" in col_set:
+                cur.execute("CREATE INDEX idx_el ON IONICDATA (ELEMENT COLLATE NOCASE);")
+            if "Q" in col_set:
+                cur.execute("CREATE INDEX idx_q ON IONICDATA (Q);")
+            if {"A", "ELEMENT", "Q"}.issubset(col_set):
+                cur.execute("CREATE INDEX idx_a_el_q ON IONICDATA (A, ELEMENT COLLATE NOCASE, Q);")
 
-    # Create indexes on commonly queried columns for fast filtering & sorting
-    col_set = set(selected_cols)
-    if "A" in col_set:
-        c.execute(f"CREATE INDEX idx_a ON {table_name} (A);")
-    if "ELEMENT" in col_set:
-        c.execute(f"CREATE INDEX idx_el ON {table_name} (ELEMENT COLLATE NOCASE);")
-    if "Q" in col_set:
-        c.execute(f"CREATE INDEX idx_q ON {table_name} (Q);")
-    if {"A", "ELEMENT", "Q"}.issubset(col_set):
-        c.execute(f"CREATE INDEX idx_a_el_q ON {table_name} (A, ELEMENT COLLATE NOCASE, Q);")
+        conn.commit()
+    finally:
+        conn.close()
 
-    conn.commit()
-    conn.close()
-
+    elapsed = time.perf_counter() - t0
+    size_mib = os.path.getsize(output_path) / (1024 * 1024)
     return {
-        "db_path": db_path,
-        "rows": len(rows_to_insert),
-        "cols": len(selected_cols),
-        "elapsed": time.perf_counter() - t0,
+        "output_path": output_path,
+        "rows": len(rows_buffer),
+        "cols": len(columns),
+        "elapsed": elapsed,
+        "size_mib": size_mib,
+        "create_indexes": create_indexes,
         "skipped": skipped,
     }
 
 
 # ==============================================================================
-# Background Worker Thread
+# 2. 后台建库线程
 # ==============================================================================
-class GenerateDBWorker(QThread):
+class BuildWorker(QThread):
     finished_sig = pyqtSignal(dict)
     error_sig = pyqtSignal(str)
 
-    def __init__(self, nubase_path, binding_csv, year, selected_cols, db_path):
+    def __init__(self, nubase_path, binding_csv, year, columns, output_path, create_indexes):
         super().__init__()
         self.nubase_path = nubase_path
         self.binding_csv = binding_csv
         self.year = year
-        self.selected_cols = selected_cols
-        self.db_path = db_path
+        self.columns = columns
+        self.output_path = output_path
+        self.create_indexes = create_indexes
 
     def run(self):
         try:
-            result = build_nubase_db(
+            info = build_nubase_db(
                 nubase_path=self.nubase_path,
                 binding_csv=self.binding_csv,
                 year=self.year,
-                selected_cols=self.selected_cols,
-                db_path=self.db_path,
+                columns=self.columns,
+                output_path=self.output_path,
+                create_indexes=self.create_indexes,
             )
-            self.finished_sig.emit(result)
+            self.finished_sig.emit(info)
         except Exception as e:
             self.error_sig.emit(str(e))
 
 
 # ==============================================================================
-# Main GUI Window
+# 3. 主 GUI 窗口
 # ==============================================================================
-class NubaseDatabaseGUI(QMainWindow):
+class NubaseDbGui(QMainWindow):
     DB_CONN_NAME = "nubase_viewer_conn"
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("NUBASE Nuclear DataBase Generator & Viewer")
-        self.resize(1180, 780)
-        self.apply_global_font()
-
+        self.db = None
         self.model = None
         self.current_db_path = None
-        self.current_table_cols = set()
+        self.current_db_columns = set()
         self.worker = None
         self._syncing_preset = False
 
+        self.apply_global_font()
         self.init_ui()
 
     def apply_global_font(self):
         curr_system = platform.system()
         if curr_system == "Windows":
-            font_family = ["Consolas", "Microsoft YaHei UI", "Courier New"]
+            font_family = ["Microsoft YaHei UI", "Consolas", "Courier New"]
         elif curr_system == "Darwin":
-            font_family = ["Menlo", "Monaco", "PingFang SC", "Heiti SC"]
+            font_family = ["PingFang SC", "Menlo", "Heiti SC"]
         else:
-            font_family = ["Ubuntu Mono", "DejaVu Sans Mono", "Noto Sans CJK SC", "WenQuanYi Zen Hei"]
+            font_family = ["Noto Sans CJK SC", "WenQuanYi Zen Hei", "DejaVu Sans"]
+
         font = QFont()
         font.setFamilies(font_family)
         font.setPointSize(10)
         QApplication.instance().setFont(font)
 
     def init_ui(self):
+        self.setWindowTitle("NUBASE 离子数据库生成与浏览器")
+        self.resize(1280, 820)
+
         central = QWidget()
         self.setCentralWidget(central)
-        main_layout = QVBoxLayout(central)
-        main_layout.setSpacing(8)
+        root_layout = QVBoxLayout(central)
 
-        # ------------------------------------------------------------------
-        # Upper Panel 1: Database Generation Controls
-        # ------------------------------------------------------------------
-        self.gen_group = QGroupBox("数据库生成配置 (Database Generator)")
-        gen_layout = QVBoxLayout(self.gen_group)
-        gen_layout.setSpacing(6)
+        splitter = QSplitter(Qt.Vertical)
+        root_layout.addWidget(splitter)
 
-        # Row 1: NUBASE version + Preset + Output Dir + Output Filename
+        # ==================== 上半部分：功能区 ====================
+        top_widget = QWidget()
+        top_layout = QVBoxLayout(top_widget)
+        top_layout.setContentsMargins(4, 4, 4, 4)
+
+        # --- 1) 数据库生成配置 ---
+        gen_group = QGroupBox("1. 数据库生成配置")
+        gen_layout = QVBoxLayout(gen_group)
+
+        # 第一行：年份选择 + 网页端模式勾选项 + 输出目录/文件名
         row1 = QHBoxLayout()
         row1.addWidget(QLabel("NUBASE 版本:"))
-        self.combo_nubase = QComboBox()
-        self.combo_nubase.addItems(list(NUBASE_FILES.keys()))
-        self.combo_nubase.setMinimumWidth(120)
-        row1.addWidget(self.combo_nubase)
+        self.combo_version = QComboBox()
+        self.combo_version.addItems(list(NUBASE_FILES.keys()))
+        self.combo_version.setCurrentText("NUBASE2026")
+        row1.addWidget(self.combo_version)
 
         row1.addSpacing(12)
-        row1.addWidget(QLabel("列模板:"))
-        self.combo_preset = QComboBox()
-        self.combo_preset.addItems(list(COLUMN_PRESETS.keys()) + ["自定义 (Custom)"])
-        self.combo_preset.setMinimumWidth(175)
-        row1.addWidget(self.combo_preset)
+        self.cb_web_mode = QCheckBox("网页端模式 (Cloudflare Pages: 不建索引，体积 < 25 MiB)")
+        self.cb_web_mode.setChecked(False)
+        self.cb_web_mode.setToolTip(
+            "勾选：自动切换为 onlineTool (9列) 且不创建 SQLite 索引，确保 .sqlite 小于 25 MiB。\n"
+            "不勾选：本地模式，自动创建查询索引，检索与排序速度最快。"
+        )
+        self.cb_web_mode.toggled.connect(self.on_web_mode_toggled)
+        row1.addWidget(self.cb_web_mode)
 
-        row1.addSpacing(12)
-        row1.addWidget(QLabel("输出目录:"))
-        self.edit_out_dir = QLineEdit(".")
-        self.edit_out_dir.setMinimumWidth(140)
-        row1.addWidget(self.edit_out_dir, stretch=1)
-        self.btn_choose_dir = QPushButton("选择目录")
-        row1.addWidget(self.btn_choose_dir)
-
-        row1.addSpacing(12)
-        row1.addWidget(QLabel("文件名:"))
-        self.edit_filename = QLineEdit("ionic_data.sqlite")
-        self.edit_filename.setMinimumWidth(170)
-        self.edit_filename.setToolTip("支持自定义名称与后缀，例如 ionic_data_2026.sqlite 或 ionic_data_2026.db")
-        row1.addWidget(self.edit_filename)
+        row1.addStretch()
         gen_layout.addLayout(row1)
 
-        # Row 2: 14 Column Checkboxes (2 rows x 7 cols)
-        cols_grid = QGridLayout()
-        cols_grid.setHorizontalSpacing(14)
-        cols_grid.setVerticalSpacing(4)
-        self.col_checkboxes = {}
-        all_cols = list(COLUMN_DEFS.keys())
-        for idx, col in enumerate(all_cols):
-            cb = QCheckBox(col)
-            cb.setChecked(True)
-            cb.stateChanged.connect(self.on_column_checkbox_changed)
-            self.col_checkboxes[col] = cb
-            cols_grid.addWidget(cb, idx // 7, idx % 7)
-        gen_layout.addLayout(cols_grid)
+        # 第二行：列预设 + 输出目录 + 文件名 + 操作按钮
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("列预设:"))
+        self.combo_preset = QComboBox()
+        self.combo_preset.addItems(list(COLUMN_PRESETS.keys()) + ["自定义"])
+        self.combo_preset.currentTextChanged.connect(self.on_preset_changed)
+        row2.addWidget(self.combo_preset)
 
-        # Row 3: Action Buttons
-        row3 = QHBoxLayout()
-        self.lbl_source_info = QLabel()
-        self.lbl_source_info.setStyleSheet("color: #666666;")
-        row3.addWidget(self.lbl_source_info, stretch=1)
+        row2.addSpacing(10)
+        row2.addWidget(QLabel("输出目录:"))
+        self.edit_out_dir = QLineEdit("./")
+        self.edit_out_dir.setMinimumWidth(140)
+        row2.addWidget(self.edit_out_dir)
 
-        self.btn_open_db = QPushButton("打开已有数据库")
+        self.btn_choose_dir = QPushButton("选择目录...")
+        self.btn_choose_dir.clicked.connect(self.choose_output_dir)
+        row2.addWidget(self.btn_choose_dir)
+
+        row2.addSpacing(10)
+        row2.addWidget(QLabel("文件名:"))
+        self.edit_filename = QLineEdit("ionic_data.sqlite")
+        self.edit_filename.setMinimumWidth(160)
+        row2.addWidget(self.edit_filename)
+
+        row2.addSpacing(10)
         self.btn_generate = QPushButton("生成数据库文件")
-        self.btn_generate.setMinimumWidth(140)
-        self.btn_generate.setStyleSheet("font-weight: bold; padding: 5px 12px;")
-        row3.addWidget(self.btn_open_db)
-        row3.addWidget(self.btn_generate)
-        gen_layout.addLayout(row3)
+        self.btn_generate.setStyleSheet("font-weight: bold; padding: 5px 14px;")
+        self.btn_generate.clicked.connect(self.start_generate_db)
+        row2.addWidget(self.btn_generate)
 
-        main_layout.addWidget(self.gen_group)
+        self.btn_open_existing = QPushButton("打开已有数据库")
+        self.btn_open_existing.clicked.connect(self.open_existing_db)
+        row2.addWidget(self.btn_open_existing)
 
-        # ------------------------------------------------------------------
-        # Upper Panel 2: Query / Filter Controls
-        # ------------------------------------------------------------------
-        self.query_group = QGroupBox("表格查询 (Query Filter)")
-        query_layout = QHBoxLayout(self.query_group)
-        query_layout.setSpacing(8)
+        gen_layout.addLayout(row2)
+
+        # 第三行：14 列自定义勾选网格 (2行 x 7列)
+        col_grid = QGridLayout()
+        col_grid.setHorizontalSpacing(14)
+        col_grid.setVerticalSpacing(4)
+        self.col_checkboxes = {}
+        for idx, col_name in enumerate(ALL_COL_NAMES):
+            cb = QCheckBox(col_name)
+            cb.setChecked(True)
+            cb.toggled.connect(self.on_column_checkbox_toggled)
+            self.col_checkboxes[col_name] = cb
+            col_grid.addWidget(cb, idx // 7, idx % 7)
+        gen_layout.addLayout(col_grid)
+
+        top_layout.addWidget(gen_group)
+
+        # --- 2) 数据库查询过滤 ---
+        query_group = QGroupBox("2. 数据库查询过滤（留空表示不限制，支持点击表头排序）")
+        query_layout = QHBoxLayout(query_group)
 
         query_layout.addWidget(QLabel("快捷查询:"))
         self.edit_quick = QLineEdit()
         self.edit_quick.setPlaceholderText("如 208Pb79(0) / 208Pb79 / 208Pb / Pb79(1)")
         self.edit_quick.setMinimumWidth(240)
-        query_layout.addWidget(self.edit_quick, stretch=2)
+        self.edit_quick.returnPressed.connect(self.apply_quick_query)
+        query_layout.addWidget(self.edit_quick)
 
+        query_layout.addSpacing(10)
         query_layout.addWidget(QLabel("A:"))
         self.edit_a = QLineEdit()
+        self.edit_a.setFixedWidth(70)
         self.edit_a.setPlaceholderText("如 208")
-        self.edit_a.setMaximumWidth(75)
+        self.edit_a.returnPressed.connect(self.apply_field_filter)
         query_layout.addWidget(self.edit_a)
 
         query_layout.addWidget(QLabel("Element:"))
         self.edit_el = QLineEdit()
+        self.edit_el.setFixedWidth(70)
         self.edit_el.setPlaceholderText("如 Pb")
-        self.edit_el.setMaximumWidth(75)
+        self.edit_el.returnPressed.connect(self.apply_field_filter)
         query_layout.addWidget(self.edit_el)
 
         query_layout.addWidget(QLabel("Q:"))
         self.edit_q = QLineEdit()
+        self.edit_q.setFixedWidth(70)
         self.edit_q.setPlaceholderText("如 79")
-        self.edit_q.setMaximumWidth(75)
+        self.edit_q.returnPressed.connect(self.apply_field_filter)
         query_layout.addWidget(self.edit_q)
 
         query_layout.addWidget(QLabel("ISOMERIC:"))
         self.edit_iso = QLineEdit()
+        self.edit_iso.setFixedWidth(60)
         self.edit_iso.setPlaceholderText("如 0")
-        self.edit_iso.setMaximumWidth(65)
+        self.edit_iso.returnPressed.connect(self.apply_field_filter)
         query_layout.addWidget(self.edit_iso)
 
-        self.btn_query = QPushButton("查询")
+        self.btn_search = QPushButton("查询")
+        self.btn_search.clicked.connect(self.on_search_clicked)
+        query_layout.addWidget(self.btn_search)
+
         self.btn_reset = QPushButton("重置")
-        query_layout.addWidget(self.btn_query)
+        self.btn_reset.clicked.connect(self.reset_filter)
         query_layout.addWidget(self.btn_reset)
 
-        main_layout.addWidget(self.query_group)
+        query_layout.addStretch()
+        top_layout.addWidget(query_group)
 
-        # ------------------------------------------------------------------
-        # Lower Panel: Database Table View
-        # ------------------------------------------------------------------
+        splitter.addWidget(top_widget)
+
+        # ==================== 下半部分：数据表格 ====================
+        bottom_widget = QWidget()
+        bottom_layout = QVBoxLayout(bottom_widget)
+        bottom_layout.setContentsMargins(4, 4, 4, 4)
+
         self.table_view = QTableView()
-        self.table_view.setSortingEnabled(True)
-        self.table_view.setAlternatingRowColors(True)
         self.table_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table_view.setSelectionBehavior(QAbstractItemView.SelectRows)
-        main_layout.addWidget(self.table_view, stretch=1)
+        self.table_view.setAlternatingRowColors(True)
+        self.table_view.setSortingEnabled(True)
+        self.table_view.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.table_view.horizontalHeader().setStretchLastSection(True)
+        bottom_layout.addWidget(self.table_view)
 
-        # ------------------------------------------------------------------
-        # Status Bar
-        # ------------------------------------------------------------------
+        splitter.addWidget(bottom_widget)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+
+        # 状态栏
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.lbl_row_count = QLabel("未加载数据库")
-        self.status_bar.addPermanentWidget(self.lbl_row_count)
-        self.status_bar.showMessage("就绪")
+        self.status_bar.showMessage("就绪：请选择 NUBASE 版本生成数据库，或直接打开已有 .sqlite/.db 文件。")
 
-        # ------------------------------------------------------------------
-        # Signal Connections
-        # ------------------------------------------------------------------
-        self.combo_nubase.currentTextChanged.connect(self.update_source_info)
-        self.combo_preset.currentTextChanged.connect(self.on_preset_changed)
-        self.btn_choose_dir.clicked.connect(self.select_output_dir)
-        self.btn_generate.clicked.connect(self.start_generate_db)
-        self.btn_open_db.clicked.connect(self.open_existing_db)
+        # 收集生成期间需要禁用的控件
+        self.config_widgets = [
+            self.combo_version,
+            self.cb_web_mode,
+            self.combo_preset,
+            self.edit_out_dir,
+            self.btn_choose_dir,
+            self.edit_filename,
+            self.btn_generate,
+            self.btn_open_existing,
+            *self.col_checkboxes.values(),
+        ]
 
-        self.edit_quick.returnPressed.connect(self.apply_quick_query)
-        self.edit_a.returnPressed.connect(self.apply_field_query)
-        self.edit_el.returnPressed.connect(self.apply_field_query)
-        self.edit_q.returnPressed.connect(self.apply_field_query)
-        self.edit_iso.returnPressed.connect(self.apply_field_query)
-        self.btn_query.clicked.connect(self.on_query_button_clicked)
-        self.btn_reset.clicked.connect(self.reset_query)
-
-        self.update_source_info()
-        self.set_query_enabled(False)
-
-    # ----------------------------------------------------------------------
-    # UI State Helpers
-    # ----------------------------------------------------------------------
-    def update_source_info(self):
-        key = self.combo_nubase.currentText()
-        _, fname = NUBASE_FILES[key]
-        src_path = os.path.join(NUBASE_DIR, fname)
-        exists_tag = "已找到" if os.path.exists(src_path) else "未找到!"
-        self.lbl_source_info.setText(f"源文件: {src_path} ({exists_tag}) | 结合能表: {BINDING_ENERGY_CSV}")
+    # --------------------------------------------------------------------------
+    # 配置区交互联动
+    # --------------------------------------------------------------------------
+    def on_web_mode_toggled(self, checked: bool):
+        if checked:
+            self.combo_preset.setCurrentText("onlineTool (9列)")
+            if not self.edit_filename.text().strip():
+                self.edit_filename.setText("ionic_data.sqlite")
+            self.status_bar.showMessage("已切换为网页端模式：自动选用 onlineTool (9列) 且跳过索引创建。")
+        else:
+            self.combo_preset.setCurrentText("全部列 (Full, 14列)")
+            self.status_bar.showMessage("已切换为本地模式：自动选用全部 14 列并创建查询索引。")
 
     def on_preset_changed(self, preset_name: str):
-        if self._syncing_preset or preset_name not in COLUMN_PRESETS:
+        if preset_name not in COLUMN_PRESETS:
             return
         self._syncing_preset = True
         target_cols = set(COLUMN_PRESETS[preset_name])
-        for col, cb in self.col_checkboxes.items():
-            cb.setChecked(col in target_cols)
+        for col_name, cb in self.col_checkboxes.items():
+            cb.setChecked(col_name in target_cols)
         self._syncing_preset = False
 
-    def on_column_checkbox_changed(self):
+    def on_column_checkbox_toggled(self):
         if self._syncing_preset:
             return
-        checked_cols = [col for col, cb in self.col_checkboxes.items() if cb.isChecked()]
-        self._syncing_preset = True
+        selected = [c for c in ALL_COL_NAMES if self.col_checkboxes[c].isChecked()]
         matched_preset = None
-        for name, cols in COLUMN_PRESETS.items():
-            if checked_cols == cols:
-                matched_preset = name
+        for pname, pcols in COLUMN_PRESETS.items():
+            if selected == pcols:
+                matched_preset = pname
                 break
-        self.combo_preset.setCurrentText(matched_preset if matched_preset else "自定义 (Custom)")
-        self._syncing_preset = False
+        self.combo_preset.blockSignals(True)
+        self.combo_preset.setCurrentText(matched_preset if matched_preset else "自定义")
+        self.combo_preset.blockSignals(False)
 
-    def select_output_dir(self):
-        folder = QFileDialog.getExistingDirectory(self, "选择输出目录", self.edit_out_dir.text() or ".")
-        if folder:
-            self.edit_out_dir.setText(folder)
+    def choose_output_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择输出目录", self.edit_out_dir.text().strip() or "./")
+        if d:
+            self.edit_out_dir.setText(d)
 
-    def set_generation_controls_enabled(self, enabled: bool):
-        self.gen_group.setEnabled(enabled)
-        self.query_group.setEnabled(enabled and self.model is not None)
+    def set_config_enabled(self, enabled: bool):
+        for w in self.config_widgets:
+            w.setEnabled(enabled)
 
-    def set_query_enabled(self, enabled: bool):
-        self.query_group.setEnabled(enabled)
-        if enabled:
-            self.edit_a.setEnabled("A" in self.current_table_cols)
-            self.edit_el.setEnabled("ELEMENT" in self.current_table_cols)
-            self.edit_q.setEnabled("Q" in self.current_table_cols)
-            self.edit_iso.setEnabled("ISOMERIC" in self.current_table_cols)
-
-    # ----------------------------------------------------------------------
-    # Database Generation Workflow (QThread)
-    # ----------------------------------------------------------------------
+    # --------------------------------------------------------------------------
+    # 数据库生成流程
+    # --------------------------------------------------------------------------
     def start_generate_db(self):
-        selected_cols = [col for col, cb in self.col_checkboxes.items() if cb.isChecked()]
+        selected_cols = [c for c in ALL_COL_NAMES if self.col_checkboxes[c].isChecked()]
         if not selected_cols:
-            QMessageBox.warning(self, "提示", "请至少选择一列再生成数据库！")
+            QMessageBox.warning(self, "提示", "请至少勾选一列！")
             return
 
-        out_dir = self.edit_out_dir.text().strip() or "."
         filename = self.edit_filename.text().strip()
         if not filename:
-            QMessageBox.warning(self, "提示", "请输入输出数据库文件名！")
+            QMessageBox.warning(self, "提示", "输出文件名不能为空！")
             return
 
-        key = self.combo_nubase.currentText()
-        year, nubase_fname = NUBASE_FILES[key]
-        nubase_path = os.path.join(NUBASE_DIR, nubase_fname)
-        db_path = os.path.join(out_dir, filename)
+        out_dir = self.edit_out_dir.text().strip() or "./"
+        output_path = os.path.join(out_dir, filename)
+
+        ver_key = self.combo_version.currentText()
+        year, nubase_file = NUBASE_FILES[ver_key]
+        nubase_path = os.path.join(NUBASE_DIR, nubase_file)
 
         if not os.path.exists(nubase_path):
-            QMessageBox.critical(self, "文件缺失", f"未找到数据文件：\n{nubase_path}")
+            QMessageBox.critical(self, "文件缺失", f"找不到源数据文件：\n{os.path.abspath(nubase_path)}")
             return
         if not os.path.exists(BINDING_ENERGY_CSV):
-            QMessageBox.critical(self, "文件缺失", f"未找到电子结合能文件：\n{BINDING_ENERGY_CSV}")
+            QMessageBox.critical(self, "文件缺失", f"找不到结合能文件：\n{os.path.abspath(BINDING_ENERGY_CSV)}")
             return
 
-        # Release current SQLite handle before overwriting target file
+        # 释放旧连接，防止覆盖同名 .sqlite 时报文件占用错误
         self.close_current_db()
 
-        # Disable controls & update status bar
-        self.set_generation_controls_enabled(False)
-        self.status_bar.showMessage("正在生成数据库...")
-        self.lbl_row_count.setText("生成中...")
+        create_indexes = not self.cb_web_mode.isChecked()
+        mode_str = "网页端模式 (无索引)" if self.cb_web_mode.isChecked() else "本地模式 (带索引)"
 
-        self.worker = GenerateDBWorker(
+        self.set_config_enabled(False)
+        self.status_bar.showMessage(f"正在生成数据库 ({ver_key}, {mode_str})...")
+
+        self.worker = BuildWorker(
             nubase_path=nubase_path,
             binding_csv=BINDING_ENERGY_CSV,
             year=year,
-            selected_cols=selected_cols,
-            db_path=db_path,
+            columns=selected_cols,
+            output_path=output_path,
+            create_indexes=create_indexes,
         )
         self.worker.finished_sig.connect(self.on_generate_finished)
         self.worker.error_sig.connect(self.on_generate_error)
-        self.worker.finished.connect(self.worker.deleteLater)
         self.worker.start()
 
-    def on_generate_finished(self, result: dict):
-        self.set_generation_controls_enabled(True)
-        db_path = result["db_path"]
-        elapsed = result["elapsed"]
-        rows = result["rows"]
-        self.load_database(db_path)
-        self.status_bar.showMessage(
-            f"数据库生成完成：{db_path}（共 {rows:,} 条记录，耗时 {elapsed:.2f} s）"
+    def on_generate_finished(self, info: dict):
+        self.set_config_enabled(True)
+        out_path = info["output_path"]
+        size_mib = info["size_mib"]
+        mode_tag = "本地模式/带索引" if info["create_indexes"] else "网页端模式/无索引"
+
+        self.load_database(out_path)
+
+        msg = (
+            f"生成完成 [{mode_tag}]：{os.path.basename(out_path)} | "
+            f"{info['rows']:,} 条记录, {info['cols']} 列 | "
+            f"体积 {size_mib:.2f} MiB | 耗时 {info['elapsed']:.2f} s"
         )
+        self.status_bar.showMessage(msg)
+
+        if not info["create_indexes"] and size_mib >= CF_PAGES_LIMIT_MIB:
+            QMessageBox.warning(
+                self,
+                "体积提醒",
+                f"当前生成的 .sqlite 体积为 {size_mib:.2f} MiB，已超过 Cloudflare Pages 的 {CF_PAGES_LIMIT_MIB:.0f} MiB 限制。\n"
+                "建议减少勾选的列数后重新生成。",
+            )
 
     def on_generate_error(self, err_msg: str):
-        self.set_generation_controls_enabled(True)
-        self.status_bar.showMessage("数据库生成失败")
-        self.lbl_row_count.setText("未加载数据库")
-        QMessageBox.critical(self, "生成失败", f"生成数据库时发生错误：\n{err_msg}")
+        self.set_config_enabled(True)
+        self.status_bar.showMessage("生成数据库失败。")
+        QMessageBox.critical(self, "生成失败", f"生成数据库时出错：\n{err_msg}")
 
-    # ----------------------------------------------------------------------
-    # SQLite Connection & Table Loading
-    # ----------------------------------------------------------------------
+    # --------------------------------------------------------------------------
+    # 数据库打开、释放与查询
+    # --------------------------------------------------------------------------
+    def open_existing_db(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开已有 SQLite 数据库", "./", "SQLite Database (*.sqlite *.db *.sqlite3);;All Files (*)"
+        )
+        if path:
+            self.load_database(path)
+
     def close_current_db(self):
         self.table_view.setModel(None)
         if self.model is not None:
             self.model.clear()
             self.model = None
+        if self.db is not None:
+            if self.db.isOpen():
+                self.db.close()
+            self.db = None
         if QSqlDatabase.contains(self.DB_CONN_NAME):
-            db = QSqlDatabase.database(self.DB_CONN_NAME, open=False)
-            if db.isOpen():
-                db.close()
-            del db
             QSqlDatabase.removeDatabase(self.DB_CONN_NAME)
         self.current_db_path = None
-        self.current_table_cols = set()
-
-    def open_existing_db(self):
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "打开 SQLite 数据库",
-            self.edit_out_dir.text() or ".",
-            "SQLite Database (*.sqlite *.db *.sqlite3);;All Files (*)",
-        )
-        if file_path:
-            self.load_database(file_path)
+        self.current_db_columns = set()
 
     def load_database(self, db_path: str):
         self.close_current_db()
 
-        db = QSqlDatabase.addDatabase("QSQLITE", self.DB_CONN_NAME)
-        db.setDatabaseName(db_path)
-        if not db.open():
-            QMessageBox.critical(self, "打开失败", f"无法打开数据库：{db_path}")
+        self.db = QSqlDatabase.addDatabase("QSQLITE", self.DB_CONN_NAME)
+        self.db.setDatabaseName(db_path)
+        if not self.db.open():
+            QMessageBox.critical(self, "打开失败", f"无法打开数据库：\n{db_path}")
             return
 
         self.current_db_path = db_path
-        self.model = QSqlTableModel(self, db)
+        self.model = QSqlTableModel(self, self.db)
         self.model.setTable("IONICDATA")
+        self.model.setEditStrategy(QSqlTableModel.OnManualSubmit)
         self.model.select()
 
-        # Inspect available columns in the loaded table
+        # 获取当前数据库实际包含的列，自动禁用缺失列对应的查询框
         rec = self.model.record()
-        self.current_table_cols = {rec.fieldName(i).upper() for i in range(rec.count())}
+        self.current_db_columns = {rec.fieldName(i).upper() for i in range(rec.count())}
+        self.edit_a.setEnabled("A" in self.current_db_columns)
+        self.edit_el.setEnabled("ELEMENT" in self.current_db_columns)
+        self.edit_q.setEnabled("Q" in self.current_db_columns)
+        self.edit_iso.setEnabled("ISOMERIC" in self.current_db_columns)
 
         self.table_view.setModel(self.model)
         self.table_view.resizeColumnsToContents()
+        self.update_match_count("")
 
-        # Clear old filter inputs & enable query bar
-        for edit in (self.edit_quick, self.edit_a, self.edit_el, self.edit_q, self.edit_iso):
-            edit.clear()
-        self.set_query_enabled(True)
-        self.update_row_count("")
-        self.status_bar.showMessage(f"已加载数据库：{db_path}")
-
-    def update_row_count(self, where_clause: str):
-        if not QSqlDatabase.contains(self.DB_CONN_NAME):
-            self.lbl_row_count.setText("未加载数据库")
-            return
-        db = QSqlDatabase.database(self.DB_CONN_NAME)
-        query = QSqlQuery(db)
-        sql = "SELECT COUNT(*) FROM IONICDATA"
-        if where_clause:
-            sql += f" WHERE {where_clause}"
-        if query.exec_(sql) and query.next():
-            cnt = query.value(0)
-            fname = os.path.basename(self.current_db_path or "")
-            self.lbl_row_count.setText(f"{fname} | 匹配记录：{cnt:,} 条")
-
-    # ----------------------------------------------------------------------
-    # Query / Filter Logic
-    # ----------------------------------------------------------------------
-    def on_query_button_clicked(self):
-        # If quick box has text and individual boxes are all empty, parse quick box first
-        quick_text = self.edit_quick.text().strip()
-        fields_empty = not any(
-            e.text().strip() for e in (self.edit_a, self.edit_el, self.edit_q, self.edit_iso)
-        )
-        if quick_text and fields_empty:
+    def on_search_clicked(self):
+        if self.edit_quick.text().strip():
             self.apply_quick_query()
         else:
-            self.apply_field_query()
+            self.apply_field_filter()
 
     def apply_quick_query(self):
-        if self.model is None:
-            return
-        raw = self.edit_quick.text().strip()
-        if not raw:
-            self.reset_query()
+        text = self.edit_quick.text().strip()
+        if not text:
+            self.apply_field_filter()
             return
 
-        m = ION_QUERY_RE.match(raw)
+        m = ION_QUERY_RE.match(text)
         if not m:
             QMessageBox.warning(
                 self,
-                "格式无法识别",
-                f"无法解析快捷查询 '{raw}'。\n\n支持格式示例：\n"
-                "• 208Pb (AElement)\n"
-                "• 208Pb79 (AElementQ)\n"
-                "• 208Pb79(0) (AElementQ(ISOMERIC))\n"
-                "• Pb79 (ElementQ)\n"
-                "• Pb79(1) (ElementQ(ISOMERIC))\n\n"
-                "如需查询 A 和 Q 等任意组合，请直接填写右侧对应输入框。",
+                "格式无法解析",
+                f"无法解析快捷输入 '{text}'。\n"
+                "支持格式示例：208Pb79(0)、208Pb79、208Pb、Pb79、Pb79(1)、Pb。",
             )
             return
 
@@ -742,65 +731,75 @@ class NubaseDatabaseGUI(QMainWindow):
         self.edit_el.setText(m.group("EL") or "")
         self.edit_q.setText(m.group("Q") or "")
         self.edit_iso.setText(m.group("ISO") or "")
-        self.apply_field_query()
+        self.apply_field_filter()
 
-    def apply_field_query(self):
+    def apply_field_filter(self):
         if self.model is None:
             return
 
-        conditions = []
+        clauses = []
+        a_txt = self.edit_a.text().strip()
+        el_txt = self.edit_el.text().strip()
+        q_txt = self.edit_q.text().strip()
+        iso_txt = self.edit_iso.text().strip()
 
-        a_str = self.edit_a.text().strip()
-        if a_str and "A" in self.current_table_cols:
-            try:
-                conditions.append(f"A = {int(a_str)}")
-            except ValueError:
-                QMessageBox.warning(self, "输入错误", f"A 必须为整数，当前输入：'{a_str}'")
+        if a_txt and "A" in self.current_db_columns:
+            if not a_txt.isdigit():
+                QMessageBox.warning(self, "输入错误", "A 必须为整数！")
                 return
+            clauses.append(f"A = {int(a_txt)}")
 
-        el_str = self.edit_el.text().strip()
-        if el_str and "ELEMENT" in self.current_table_cols:
-            el_safe = el_str.replace("'", "''")
-            conditions.append(f"ELEMENT = '{el_safe}' COLLATE NOCASE")
+        if el_txt and "ELEMENT" in self.current_db_columns:
+            safe_el = el_txt.replace("'", "''")
+            clauses.append(f"ELEMENT = '{safe_el}' COLLATE NOCASE")
 
-        q_str = self.edit_q.text().strip()
-        if q_str and "Q" in self.current_table_cols:
-            try:
-                conditions.append(f"Q = {int(q_str)}")
-            except ValueError:
-                QMessageBox.warning(self, "输入错误", f"Q 必须为整数，当前输入：'{q_str}'")
+        if q_txt and "Q" in self.current_db_columns:
+            if not q_txt.isdigit():
+                QMessageBox.warning(self, "输入错误", "Q 必须为整数！")
                 return
+            clauses.append(f"Q = {int(q_txt)}")
 
-        iso_str = self.edit_iso.text().strip()
-        if iso_str and "ISOMERIC" in self.current_table_cols:
-            iso_safe = iso_str.replace("'", "''")
-            conditions.append(f"ISOMERIC = '{iso_safe}'")
+        if iso_txt and "ISOMERIC" in self.current_db_columns:
+            safe_iso = iso_txt.replace("'", "''")
+            clauses.append(f"ISOMERIC = '{safe_iso}'")
 
-        where_clause = " AND ".join(conditions)
-        self.model.setFilter(where_clause)
+        filter_str = " AND ".join(clauses)
+        self.model.setFilter(filter_str)
         self.model.select()
-        self.update_row_count(where_clause)
+        self.update_match_count(filter_str)
 
-    def reset_query(self):
-        if self.model is None:
+    def reset_filter(self):
+        self.edit_quick.clear()
+        self.edit_a.clear()
+        self.edit_el.clear()
+        self.edit_q.clear()
+        self.edit_iso.clear()
+        if self.model is not None:
+            self.model.setFilter("")
+            self.model.select()
+            self.update_match_count("")
+
+    def update_match_count(self, filter_str: str):
+        if self.db is None or not self.db.isOpen():
             return
-        for edit in (self.edit_quick, self.edit_a, self.edit_el, self.edit_q, self.edit_iso):
-            edit.clear()
-        self.model.setFilter("")
-        self.model.select()
-        self.update_row_count("")
+        sql = "SELECT COUNT(*) FROM IONICDATA"
+        if filter_str:
+            sql += f" WHERE {filter_str}"
+        q = QSqlQuery(self.db)
+        if q.exec_(sql) and q.next():
+            cnt = q.value(0)
+            size_mib = os.path.getsize(self.current_db_path) / (1024 * 1024)
+            self.status_bar.showMessage(
+                f"当前数据库: {os.path.basename(self.current_db_path)} ({size_mib:.2f} MiB) | 共匹配 {cnt:,} 条记录"
+            )
 
     def closeEvent(self, event):
         self.close_current_db()
         super().closeEvent(event)
 
 
-def main():
+if __name__ == "__main__":
     app = QApplication(sys.argv)
-    win = NubaseDatabaseGUI()
+    win = NubaseDbGui()
     win.show()
     sys.exit(app.exec_())
-
-
-if __name__ == "__main__":
-    main()
