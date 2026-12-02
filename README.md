@@ -1,6 +1,12 @@
 # make-database
 A repo to generate ion database from NUBASE from 97 to 26 version
 
+## Caution
+- $Z = 0$: included in database
+- $Z = 1 \sim 103$ (`H` to `Lr`): included from $Q = 0$ to $Q = Z-1$
+- $Z = 104 \sim 110$ (`Rf` to `Ds`): included only $Q = Z -1$ and $Q = Z-2$
+- $Z = 111 \sim 118$ (`Rg` to `Og`): not included
+
 ## Usage
 - CLI: `gen_nubase.py`
 ```bash
