@@ -668,27 +668,30 @@ class NubaseDbGui(QMainWindow):
         self.table_view.setModel(None)
         if self.model is not None:
             self.model.clear()
-            self.model = None
-        if self.db is not None:
-            if self.db.isOpen():
-                self.db.close()
-            self.db = None
-        if QSqlDatabase.contains(self.DB_CONN_NAME):
-            QSqlDatabase.removeDatabase(self.DB_CONN_NAME)
+            self.model = None  # 无父对象，此处会立即析构 C++ 底层模型与查询句柄
+        if self.db is not None and self.db.isOpen():
+            self.db.close()    # 释放 .sqlite 文件锁，但保留连接对象复用
         self.current_db_path = None
-        self.current_db_columns = set()
+        self.current_db_columns = set() 
 
     def load_database(self, db_path: str):
         self.close_current_db()
 
-        self.db = QSqlDatabase.addDatabase("QSQLITE", self.DB_CONN_NAME)
+        # 复用同一个 QSqlDatabase 连接，不再反复 addDatabase / removeDatabase
+        if self.db is None:
+            if QSqlDatabase.contains(self.DB_CONN_NAME):
+                self.db = QSqlDatabase.database(self.DB_CONN_NAME)
+            else:
+                self.db = QSqlDatabase.addDatabase("QSQLITE", self.DB_CONN_NAME)
+
         self.db.setDatabaseName(db_path)
         if not self.db.open():
             QMessageBox.critical(self, "打开失败", f"无法打开数据库：\n{db_path}")
             return
 
         self.current_db_path = db_path
-        self.model = QSqlTableModel(self, self.db)
+        # 关键修复：parent 设为 None，确保 close_current_db 时能立刻释放底层引用
+        self.model = QSqlTableModel(None, self.db)
         self.model.setTable("IONICDATA")
         self.model.setEditStrategy(QSqlTableModel.OnManualSubmit)
         self.model.select()
@@ -792,6 +795,7 @@ class NubaseDbGui(QMainWindow):
             self.status_bar.showMessage(
                 f"当前数据库: {os.path.basename(self.current_db_path)} ({size_mib:.2f} MiB) | 共匹配 {cnt:,} 条记录"
             )
+        q.finish()
 
     def closeEvent(self, event):
         self.close_current_db()
